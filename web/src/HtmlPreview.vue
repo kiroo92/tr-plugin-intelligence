@@ -29,9 +29,10 @@ const source = computed(() => previewDocument(props.html))
 // Compact measurements belong to this mounted frame; its parent's dimensions
 // determine the scale while the document keeps a stable desktop canvas size.
 const frame = ref<HTMLIFrameElement>()
+const width = ref(1280)
 const scale = ref(1)
 const frameStyle = computed(() => ({
-  width: '1280px',
+  width: width.value + 'px',
   height: '960px',
   minHeight: '0',
   flexShrink: 0,
@@ -47,9 +48,11 @@ let sizeObserver: ResizeObserver | undefined
 function resize(): void {
   const parent = frame.value?.parentElement
   if (!parent) return
-  // Use a stable desktop viewport so fixed-size model documents are scaled
-  // together with their backgrounds and animation instead of being cropped by cards.
-  const next = Math.min(parent.clientWidth / 1280, parent.clientHeight / 960)
+  // Keep at least the original 1280 × 960 viewport. Expand horizontally for
+  // the wider gallery cards so responsive artwork fills the available space.
+  if (!parent.clientHeight || !parent.clientWidth) return
+  width.value = Math.max(1280, Math.round(parent.clientWidth * 960 / parent.clientHeight))
+  const next = Math.min(parent.clientWidth / width.value, parent.clientHeight / 960)
   if (next > 0) scale.value = next
 }
 

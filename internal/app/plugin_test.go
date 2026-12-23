@@ -719,6 +719,45 @@ func TestConfigViewCarriesGroupRate(t *testing.T) {
 	}
 }
 
+// An earlier unjudged drawing stays in the gallery after a newer judgment,
+// without leaking its payload into the list or affecting the success rate.
+func TestGalleryKeepsUnjudgedArtwork(t *testing.T) {
+	fixture := newFixture(t, strings.Repeat("k", masterKeyMinLength))
+	fixture.groups = []groupInfo{{ID: 12, Name: "default"}}
+	fixture.request(t, http.MethodPut, "/admin/settings", map[string]any{"enabled": true}, adminCaller())
+	db := fixture.plugin.db
+	if _, err := db.Exec(`INSERT INTO configs
+		(id, group_id, group_name, model, benchmark, base_url, created_at, updated_at)
+		VALUES (1,12,'default','m','drawing','https://relay.example.com/v1',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO runs
+		(id,config_id,group_id,model,benchmark,status,verdict,phase,html,question,created_at,updated_at)
+		VALUES ('old',1,12,'m','drawing','failed','unknown','complete','old-html','old-prompt',1,1),
+		       ('empty',1,12,'m','drawing','failed','error','complete','','',2,2),
+		       ('new',1,12,'m','drawing','succeeded','passed','complete','new-html','',3,3)`); err != nil {
+		t.Fatal(err)
+	}
+	response := fixture.request(t, http.MethodGet, "/tests", nil, userCaller())
+	if strings.Contains(response.Body.String(), "old-html") || strings.Contains(response.Body.String(), "old-prompt") {
+		t.Fatal("gallery summaries included the saved document or prompt")
+	}
+	var body struct {
+		Groups []struct{ Configs []configView }
+	}
+	decode(t, response, &body)
+	if len(body.Groups) != 1 || len(body.Groups[0].Configs) != 1 {
+		t.Fatal("expected one visible configuration")
+	}
+	view := body.Groups[0].Configs[0]
+	if len(view.ExtraArtwork) != 1 || view.ExtraArtwork[0].ID != "old" || !view.ExtraArtwork[0].HasHTML {
+		t.Fatal("expected only the unjudged drawing in extra_artwork")
+	}
+	if len(view.History) != 1 || view.History[0].ID != "new" || view.PassRate == nil || *view.PassRate != 100 {
+		t.Fatal("only the judged drawing should count toward the pass rate and timeline")
+	}
+}
+
 // TestHistoryIsCappedAtSixty checks the strip's fixed slot count.
 func TestHistoryIsCappedAtSixty(t *testing.T) {
 	fixture := newFixture(t, strings.Repeat("k", masterKeyMinLength))

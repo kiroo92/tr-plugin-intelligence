@@ -1,6 +1,6 @@
-# TokenRouter 智商测试
+# TokenRouter 模型生成效果监测
 
-独立插件，把 kiroo92 分支的智商测试拆出来。按分组定时检测站点模型，记录「满血 / 降智」结论。
+独立插件，按分组定时检测站点模型，记录「满血 / 降智」结论。用户从「模型监测」进入，按模型和测试类型查看检测历史与 HTML 作品。分组用于后台配置和访问授权。
 
 只做**站点定时检测与手动检测**。没有用户自测，用户页只读。
 
@@ -10,6 +10,8 @@
 - 宿主每分钟触发一次 tick，把到期的配置入队；插件进程内的两个工作者负责实际执行，因此宿主任务超时不会打断正在进行的模型请求。
 - 结果分「执行状态」与「判定」两层：请求失败、超时、取消、额度不足都记为执行异常，**不会**显示成降智。
 - 每个配置保留最近 60 次明确结论、60 条终态诊断和 10 份完整 HTML。
+- 用户页的历史条从旧到新排列，每个色块代表一次有效检测，点击可查看当次详情。「有效记录」按时间倒序分页，可按结论筛选。同名同类型的多项测试用配置编号区分。
+- 「作品」展示仍保留的画图结果，点击「代码」直接打开源码。`GET /tests` 将有作品但暂无明确结论的摘要放在 `extra_artwork`，不计入 `history` 和通过率。完整作品仍由鉴权后的详情接口提供。
 - 管理端“测试记录”包含执行异常和无法判定的记录，行内显示最近一次错误原因。`SUBSCRIPTION_EXPIRED` 显示为检测 Key 所属订阅已过期，需要续订或更换可用 Key。
 - 列表直接显示作品缩略预览，进入可见区域时加载，屏幕外或页面隐藏时停止运行。点击作品或“HTML 预览”打开完整隔离画布，可切换源码、复制与下载。已生成作品的评价失败时，仍可查看该作品。
 
@@ -21,15 +23,16 @@
 
 ## 兼容与安装
 
-推荐添加自建插件来源，启用后刷新发现页并安装「智商测试」。
+推荐添加自建插件来源，启用后刷新发现页并安装「模型生成效果监测」。旧版可能仍显示为「智商测试」，可按插件 ID 确认。
 
-- 名称：智商测试 · kiroo92
+- 名称：模型生成效果监测 · kiroo92
 - 插件 ID：`moonup.intelligence`
 - 来源 URL：`https://github.com/kiroo92/tr-plugin-intelligence/releases/latest/download/index.json`
 - Ed25519 公钥：`/xRos0dV8zLsy9dHOxnpWeNXstJ988e/8v79AFqh8As=`
 - 发布页：https://github.com/kiroo92/tr-plugin-intelligence/releases
+- [v0.1.4 固定版本下载](https://github.com/kiroo92/tr-plugin-intelligence/releases/tag/v0.1.4) · [版本索引](https://github.com/kiroo92/tr-plugin-intelligence/releases/download/v0.1.4/index.json) · [独立签名](https://github.com/kiroo92/tr-plugin-intelligence/releases/download/v0.1.4/index.json.sig)
 
-用户页地址为 `/ext/moonup.intelligence`，管理页地址为 `/admin/ext/moonup.intelligence`，由插件声明的 ID 生成。v0.1.3 使用新的插件 ID，需要安装为 `moonup.intelligence`；已有旧 ID 安装的配置和历史不会自动转入，请停用旧安装后配置新安装。
+用户页地址为 `/ext/moonup.intelligence`，管理页地址为 `/admin/ext/moonup.intelligence`，由插件声明的 ID 生成。v0.1.4 沿用 v0.1.3 的插件 ID，已安装 v0.1.3 的站点可以直接更新。更早版本需要安装为 `moonup.intelligence`，旧 ID 下的配置和历史不会自动转入，请停用旧安装后配置新安装。
 
 从 v0.1.2 起使用上述公钥。已有插件来源需先在宿主中替换 Ed25519 公钥，再刷新来源；来源 URL 保持不变。私钥保存在服务器用户配置目录，不进入仓库或发行包。
 

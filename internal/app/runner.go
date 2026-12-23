@@ -112,7 +112,7 @@ func (plugin *Plugin) execute(ctx context.Context, run *Run) {
 		return
 	}
 	if !plugin.featureEnabled(ctx) {
-		plugin.finish(ctx, run, StatusFailed, VerdictError, "disabled", "智商测试已关闭，本次尚未提交")
+		plugin.finish(ctx, run, StatusFailed, VerdictError, "disabled", "模型监测已关闭，本次尚未提交")
 		return
 	}
 	key, err := plugin.credential(config)

@@ -1,10 +1,12 @@
-# 智商测试正式插件
+# 模型生成效果监测
 
 - 独立仓库为 https://github.com/kiroo92/tr-plugin-intelligence，主分支 main。只在本目录提交，不包含工作区其它插件。
 - 插件 ID 固定为 `moonup.intelligence`，Vite 的 pluginId 与 manifest 保持一致。用户页为 `/ext/moonup.intelligence`，管理页为 `/admin/ext/moonup.intelligence`；只在插件内维护身份，页面地址使用宿主标准规则。
 - 最新公开版本以 GitHub Releases 为准。每个版本包含五平台 tar.gz、plugin.json、checksums.txt、icon.svg、index.json 及独立 index.json.sig；签名的公钥 `/xRos0dV8zLsy9dHOxnpWeNXstJ988e/8v79AFqh8As=` 与来源 URL 写在 README。签名私钥在服务器用户配置目录 `/root/.config/TokenRouter/plugin-signing/tr-plugin-intelligence.key`，禁止进入项目或发行包，需由维护者备份。
 - 功能只含站点定时检测与手动检测。**禁止恢复用户自测**：没有用户 Key 选择、没有 `source=user` 共享结果行、没有用户提交限流。用户页只读。用户已于 2026-11-15 明确取消该功能。
-- 设计来源是 `kiroo92/TokenRouter` 的 `backend/internal/intelligence`（`service.go`、`drawing.go`、`provider/`、`remote/result.go`）与 `frontend/src/views/{admin/IntelligenceTestsView,user/IntelligenceView}.vue`、`components/intelligence/`。布局照原站：分组卡片 + 固定模型列 + 观测行 + 60 格历史条 + 图例。原型见 `../intelligence-prototype/index.html`，本插件已是正式实现。
+- 插件名和主标题为「模型生成效果监测」，用户页标签和菜单为「模型监测」。用户页 `web/src/ModelResults.vue` 按模型与测试类型切换，显示 60 格历史条、作品和有效记录，不展示分组卡片，不合并不同配置的历史。参考站仅作布局参考，不使用其图标。
+- `plugin.json` 的 `frontend.menus[].label` 每种语言最多 24 个 Unicode 字符。`go tool trplugin validate` 接受打包目录或平台归档，不能直接传 `plugin.json`。
+- 管理端沿用 `kiroo92/TokenRouter` 的分组卡片、固定模型列和观测行。原实现见 `backend/internal/intelligence`、`frontend/src/views/{admin/IntelligenceTestsView,user/IntelligenceView}.vue` 和 `components/intelligence/`，原型见 `../intelligence-prototype/index.html`。
 - 判定口径不可改：`passed` → 满血，`incorrect` → 降智，画图 `normal` → 满血、`degraded`/`suspicious` → 降智。执行失败、取消、超时、额度不足与无法判定都不得显示为降智，也不进入历史条与通过率。
 - 手填 Key 是既定前提。表单必须写明插件无法校验 Key 归属与额度；糖果测试额外提示真实地址与 Key 会发送给 Manxue。
 - 凭据：管理员长期 Key 用 AES-256-GCM 加密存 `plugin.sqlite`，主密钥取宿主 secret `credential_key`，附加认证数据为记录自身的 `key_id`，防止跨记录密文替换。主密钥缺失或解密失败时拒绝执行，**不得回退明文**。Key、密文、主密钥、远端任务编号不得出现在日志、响应或前端。

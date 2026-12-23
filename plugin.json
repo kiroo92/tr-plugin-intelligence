@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
   "id": "moonup.intelligence",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "apiVersion": 1,
   "minHostVersion": "0.7.3",
   "name": {
-    "en": "IQ tests",
-    "zh": "智商测试"
+    "en": "Model output monitoring",
+    "zh": "模型生成效果监测"
   },
   "description": {
-    "en": "Scheduled site checks that record whether grouped models answer a benchmark correctly.",
-    "zh": "按分组定时检测站点模型，记录「满血 / 降智」结论。"
+    "en": "Monitor model output with scheduled checks, review past results and compare HTML artwork.",
+    "zh": "定时监测模型生成效果，回看检测记录，对比历次 HTML 作品。"
   },
   "publisher": {
     "name": "kiroo92"
@@ -127,8 +127,8 @@
         "path": "",
         "audience": "user",
         "title": {
-          "en": "IQ tests",
-          "zh": "智商测试"
+          "en": "Model monitoring",
+          "zh": "模型监测"
         }
       },
       {
@@ -136,8 +136,8 @@
         "path": "",
         "audience": "admin",
         "title": {
-          "en": "IQ test settings",
-          "zh": "智商测试配置"
+          "en": "Model monitoring settings",
+          "zh": "模型监测配置"
         }
       }
     ],
@@ -145,8 +145,8 @@
       {
         "page": "home",
         "label": {
-          "en": "IQ tests",
-          "zh": "智商测试"
+          "en": "Model monitoring",
+          "zh": "模型监测"
         },
         "icon": "frontend/menu.svg",
         "order": 118
@@ -154,8 +154,8 @@
       {
         "page": "admin",
         "label": {
-          "en": "IQ tests",
-          "zh": "智商测试"
+          "en": "Monitoring settings",
+          "zh": "模型监测配置"
         },
         "icon": "frontend/menu.svg",
         "order": 118

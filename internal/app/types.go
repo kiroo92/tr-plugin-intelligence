@@ -77,7 +77,7 @@ var (
 	// errBusy reports an occupied configuration with an active task.
 	errBusy = errors.New("当前配置正在检测，请等待本次检测结束")
 	// errDisabled reports the plugin-level feature switch being off.
-	errDisabled = errors.New("智商测试已关闭")
+	errDisabled = errors.New("模型监测已关闭")
 	// errNoMasterKey reports a missing or unusable credential master key.
 	errNoMasterKey = errors.New("凭据主密钥未配置，无法保存或读取 API Key")
 )

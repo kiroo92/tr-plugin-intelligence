@@ -2,26 +2,18 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { TrButton, useHost } from '@tokenflux/tokenrouter-plugin-sdk'
 import HistoryStrip from './HistoryStrip.vue'
+import ModelResults from './ModelResults.vue'
 import HtmlPreview from './HtmlPreview.vue'
 import ArtworkThumbnail from './ArtworkThumbnail.vue'
+import { clockText, durationText, fullText, relativeText, speed, tokenText } from './format'
 import {
   active as isActive, benchmarkLabel, judged, observationTime, phaseLabel, verdictLabel, verdictTone,
   type AdminList, type CatalogGroup, type ConfigInput, type ConfigView, type Run, type RunDetail,
   type Settings, type UserTests,
 } from './types'
 
-// IntelligencePage.vue displays model checks in one card per routing group, a fixed
-// model column beside each model's observation rows, and a sixty-slot result
-// strip per benchmark. The administrator page adds configuration actions; the
-// user page stays read-only. Administrator history includes execution diagnostics,
-// while the result strips contain definite quality judgments. Saved artwork opens
-// in an isolated HTML preview with a separate source view.
-//
-// One page owns its requests and refresh timer. Dialog reads share the busy
-// guard so only one detail or history read starts at a time. Closing a dialog
-// clears its selected artwork and removes the preview frame.
-// Teardown aborts requests and stops polling, and a response arriving after abort
-// cannot reopen a dialog belonging to the removed page.
+// Users browse one authorized test at a time. Administrators manage the
+// original group cards and diagnostics. Both open the same protected details.
 
 const host = useHost()
 const admin = computed(() => host.route.value.pageId === 'admin')
@@ -43,8 +35,7 @@ const runs = ref<Run[]>([])
 const form = ref<ConfigInput & { id: number; key_set: boolean }>(blankForm())
 const detail = ref<Run>()
 const documentSource = ref('')
-// artworkView selects rendering or escaped source for the currently loaded
-// document; every detail read resets it so the next artwork starts in preview.
+// A gallery tile can open either the isolated artwork or its escaped source.
 const artworkView = ref<'preview' | 'source'>('preview')
 
 // catalogue holds the caller's visible groups with their multipliers and the
@@ -143,14 +134,24 @@ function groupViews(views: ConfigView[]): GroupCard[] {
   // Drawing before candy keeps the artwork row first, matching upstream order.
   for (const group of groups.values()) {
     for (const model of group.models) {
-      model.views.sort((left, right) => (left.config.benchmark === 'drawing' ? -1 : 1))
+      model.views.sort((left, right) => Number(right.config.benchmark === 'drawing') - Number(left.config.benchmark === 'drawing'))
     }
   }
   return [...groups.values()]
 }
 
 const adminCards = computed(() => groupViews(list.value?.configs ?? []))
-const userCards = computed(() => groupViews((tests.value?.groups ?? []).flatMap(group => group.configs)))
+const userViews = computed(() => (tests.value?.groups ?? []).flatMap(group => group.configs)
+  .sort((a, b) => Number(b.config.benchmark === 'drawing') - Number(a.config.benchmark === 'drawing')))
+const selectedConfig = ref<number>()
+const currentView = computed(() => userViews.value.find(view => view.config.id === selectedConfig.value)
+  ?? userViews.value.find(view => view.history.length || view.extra_artwork?.length || view.latest?.has_html) ?? userViews.value[0])
+
+function testName({ config }: ConfigView): string {
+  const duplicate = userViews.value.some(({ config: other }) => other.id !== config.id &&
+    other.model === config.model && other.benchmark === config.benchmark)
+  return config.model + ' · ' + benchmarkLabel[config.benchmark] + (duplicate ? ' #' + config.id : '')
+}
 
 const metrics = computed(() => {
   const views = list.value?.configs ?? []
@@ -185,48 +186,6 @@ const issues = computed(() => {
 })
 
 /* ---------- formatting ---------- */
-
-function pad(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
-function clockText(seconds?: number): string {
-  if (!seconds) return '—'
-  const date = new Date(seconds * 1000)
-  const today = new Date()
-  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`
-  if (date.toDateString() === today.toDateString()) return `今天 ${time}`
-  return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${time}`
-}
-
-function fullText(seconds?: number): string {
-  if (!seconds) return '—'
-  const date = new Date(seconds * 1000)
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
-    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-}
-
-function relativeText(seconds?: number): string {
-  if (!seconds) return ''
-  const minutes = Math.max(0, Math.round((Date.now() / 1000 - seconds) / 60))
-  if (minutes < 1) return '刚刚'
-  if (minutes < 60) return `${minutes} 分钟前`
-  const hours = Math.round(minutes / 60)
-  if (hours < 24) return `${hours} 小时前`
-  return `${Math.round(hours / 24)} 天前`
-}
-
-function durationText(ms?: number): string {
-  if (ms == null) return '—'
-  if (ms < 1000) return `${ms} ms`
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`
-  return `${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`
-}
-
-function tokenText(run: Run): string {
-  if (run.input_tokens == null && run.output_tokens == null) return '—'
-  return `${run.input_tokens ?? 0} / ${run.output_tokens ?? 0}`
-}
 
 function phaseText(run?: Run): string {
   return run ? phaseLabel[run.phase] ?? '检测中' : ''
@@ -428,16 +387,14 @@ async function openHistory(view: ConfigView): Promise<void> {
 }
 
 // openRun loads an authorized observation and its retained document for detail.
-// Preview is selected for every successful read; cancelled requests leave the
-// current dialog unchanged and cannot recreate an unmounted page's frame.
-async function openRun(id: string): Promise<void> {
+async function openRun(id: string, mode: 'preview' | 'source' = 'preview'): Promise<void> {
   await run(async () => {
-    const path = admin.value ? `/admin/runs/${id}` : `/runs/${id}`
+    const path = `${admin.value ? '/admin' : ''}/runs/${encodeURIComponent(id)}`
     const response = await host.request<RunDetail>('GET', path, { signal: controller.signal })
     if (controller.signal.aborted) return
     detail.value = response.run
     documentSource.value = response.html ?? ''
-    artworkView.value = 'preview'
+    artworkView.value = mode
     dialog.kind = 'detail'
     show('detail')
   })
@@ -511,16 +468,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-<div class="intel">
+<div class="intel" :class="{ 'in-user': !admin }">
   <header class="in-head">
     <div>
-      <h1>{{ admin ? '智商测试' : '智商测试' }}</h1>
-      <p>{{ admin
-        ? '按分组配置模型与测试。画图测试在本站生成 HTML 后提交评价，可自定义生成提示词。'
-        : '按分组和模型查看近期测试结果与绘图作品。测试结果仅反映当次测试表现。' }}</p>
+      <h1>模型生成效果监测</h1>
+      <p v-if="admin">按分组配置模型与测试。画图测试在本站生成 HTML 后提交评价，可自定义生成提示词。</p>
     </div>
     <div class="in-head-actions">
-      <TrButton :loading="busy" @click="reload">刷新</TrButton>
+      <select v-if="!admin && userViews.length > 1" class="in-select" aria-label="选择模型和测试类型" :disabled="busy"
+        :value="currentView?.config.id" @change="selectedConfig = Number(($event.target as HTMLSelectElement).value)">
+        <option v-for="view in userViews" :key="view.config.id" :value="view.config.id">{{ testName(view) }}</option>
+      </select>
+      <button type="button" class="in-refresh" :disabled="busy" @click="reload">
+        <svg aria-hidden="true" viewBox="0 0 24 24" class="in-icon"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6" /></svg>
+        刷新
+      </button>
       <template v-if="admin">
         <TrButton @click="openSettings">系统设置</TrButton>
         <TrButton variant="primary" @click="openConfig()">新增测试</TrButton>
@@ -542,7 +504,7 @@ onBeforeUnmount(() => {
   </div>
 
   <p v-if="admin && list && !list.enabled" class="in-banner info">
-    <span><b>智商测试已关闭。</b>用户页不可访问，定时检测停止入队；已提交的远端任务继续收敛，仍可维护配置与查看文本历史。</span>
+    <span><b>模型监测已关闭。</b>用户页不可访问，定时检测停止入队。已提交的远端任务会继续处理，管理员仍可维护配置与查看历史记录。</span>
   </p>
 
   <div v-if="admin" class="in-metrics">
@@ -553,11 +515,10 @@ onBeforeUnmount(() => {
   </div>
 
   <!-- Legend, matching the upstream colour key -->
-  <div v-if="(admin ? adminCards : userCards).length" class="in-legend" style="margin-bottom:10px">
+  <div v-if="admin && adminCards.length" class="in-legend" style="margin-bottom:10px">
     <span><i class="in-swatch" :style="{ background: 'var(--in-ok)' }" />满血</span>
     <span><i class="in-swatch" :style="{ background: 'var(--in-bad)' }" />降智</span>
-    <span><i class="in-swatch" :style="{ background: 'var(--in-sub)', opacity: 0.55 }" />执行异常</span>
-    <span style="margin-left:auto">每格表示一次明确结论，由旧到新</span>
+    <span style="margin-left:auto">由旧到新，点击色块查看当次详情</span>
   </div>
 
   <!-- Administrator cards -->
@@ -625,7 +586,7 @@ onBeforeUnmount(() => {
                 <span>明确结论 {{ view.history.length }} 次</span>
                 <span>{{ countsText(view) }}</span>
               </div>
-              <HistoryStrip :runs="view.history" />
+              <HistoryStrip :runs="view.history" @select="openRun" />
               <div class="in-history-axis"><span>较早</span><span>最近</span></div>
             </div>
             <!-- actions -->
@@ -655,67 +616,11 @@ onBeforeUnmount(() => {
     </section>
   </template>
 
-  <!-- User cards -->
-  <template v-else>
-    <div v-if="!userCards.length && tests" class="in-card">
-      <div class="in-empty"><b>暂无测试结果</b>管理员配置并完成测试后，会在这里显示结果。</div>
-    </div>
-    <section v-for="card in userCards" :key="card.id" class="in-card">
-      <div class="in-card-head">
-        <h2>{{ card.name }}</h2>
-        <span class="in-rate">倍率 <b>{{ card.rate }}×</b></span>
-      </div>
-      <div v-for="model in card.models" :key="model.model" class="in-model">
-        <div class="in-model-id">
-          <span class="in-model-name">{{ model.model }}</span>
-          <span class="in-model-kind">{{ model.views.length > 1 ? '多类型' : benchmarkLabel[model.views[0]!.config.benchmark] }}</span>
-        </div>
-        <div class="in-obs">
-          <article
-            v-for="view in model.views"
-            :key="view.config.id"
-            class="in-obs-body"
-            :class="{ 'is-active': view.active }"
-          >
-            <div class="in-art" :class="{ empty: !artworkOf(view) }">
-              <button
-                v-if="artworkOf(view)"
-                type="button"
-                :aria-label="`查看 ${model.model} 的作品`"
-                @click="openRun(artworkOf(view)!.id)"
-              ><ArtworkThumbnail :run-id="artworkOf(view)!.id" :title="`${model.model} 的作品预览`" /></button>
-              <span v-else class="in-sub">无作品</span>
-            </div>
-            <div class="in-verdict">
-              <p class="in-verdict-label">最近有效结果</p>
-              <span class="in-pill" :class="verdictTone[verdictOf(view)]">
-                {{ view.latest_judged ? verdictLabel[verdictOf(view)] : '尚无结论' }}
-              </span>
-              <p v-if="view.active" class="in-phase"><span class="in-spin" />{{ phaseText(view.latest) }}</p>
-            </div>
-            <div class="in-time">
-              <time v-if="view.latest_judged" :title="fullText(observationTime(view.latest_judged))">
-                {{ clockText(observationTime(view.latest_judged)) }}
-              </time>
-              <span v-if="view.latest_judged">{{ relativeText(observationTime(view.latest_judged)) }}</span>
-              <span v-else class="in-sub">等待首次检测</span>
-            </div>
-            <div class="in-history-panel">
-              <div class="in-history-head">
-                <span>有效结果 {{ view.history.length }} 次</span>
-                <span>{{ countsText(view) }}</span>
-              </div>
-              <HistoryStrip :runs="view.history" />
-              <div class="in-history-axis"><span>较早</span><span>最近</span></div>
-            </div>
-            <div class="in-row-actions">
-              <TrButton v-if="artworkOf(view)" :disabled="busy" @click="openRun(artworkOf(view)!.id)">HTML 预览</TrButton>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-  </template>
+  <ModelResults v-else-if="currentView" :key="currentView.config.id" :view="currentView" :busy="busy" @open="openRun" />
+  <div v-else-if="tests" class="in-card">
+    <div class="in-empty"><b>暂无测试结果</b>管理员配置并完成测试后，会在这里显示结果。</div>
+  </div>
+  <div v-else-if="busy" class="in-empty" role="status">正在加载测试结果…</div>
 
   <!-- Configuration dialog -->
   <dialog v-if="dialog.kind === 'config'" id="intel-config" class="in-dialog" @close="dialog.kind = ''">
@@ -857,7 +762,7 @@ onBeforeUnmount(() => {
     <div class="in-dialog-body">
       <label class="in-check">
         <input type="checkbox" :checked="settings?.enabled" @change="setEnabled(($event.target as HTMLInputElement).checked)">
-        开启智商测试
+        开启模型监测
       </label>
       <p class="in-sub">关闭后隐藏用户页入口、停止新的定时检测；已在途的远端任务继续收敛，管理员仍可维护配置与查看文本历史。</p>
       <div class="in-section">
@@ -907,7 +812,7 @@ onBeforeUnmount(() => {
   </dialog>
 
   <!-- Detail dialog -->
-  <dialog v-if="dialog.kind === 'detail'" id="intel-detail" class="in-dialog wide" @close="closeDialog">
+  <dialog v-if="dialog.kind === 'detail'" id="intel-detail" class="in-dialog wide" aria-label="检测详情" @close="closeDialog">
     <div class="in-dialog-head">
       <div><h2>检测详情</h2><p>{{ detail ? `${detail.model} · ${benchmarkLabel[detail.benchmark]}` : '' }}</p></div>
       <TrButton @click="closeDialog">关闭</TrButton>
@@ -915,11 +820,23 @@ onBeforeUnmount(() => {
     <div v-if="detail" class="in-dialog-body">
       <div class="in-kv">
         <div><dt>结论</dt><dd>{{ verdictLabel[detail.verdict] }}</dd></div>
-        <div><dt>完成时间</dt><dd>{{ clockText(observationTime(detail)) }}</dd></div>
-        <div><dt>耗时</dt><dd>{{ durationText(detail.duration_ms) }}</dd></div>
-        <div><dt>Token</dt><dd>{{ tokenText(detail) }}</dd></div>
+        <div><dt>{{ detail.finished_at ? '完成时间' : '更新时间' }}</dt><dd>{{ fullText(observationTime(detail)) }}</dd></div>
+        <div><dt>耗时</dt><dd>{{ durationText(detail.duration_ms) }}<span v-if="speed(detail)"> · {{ speed(detail) }} TPS</span></dd></div>
+        <div><dt>Token（输入 / 输出）</dt><dd>{{ tokenText(detail) }}</dd></div>
       </div>
       <p v-if="detail.error_message" class="in-banner bad" style="margin:12px 0 0">{{ detail.error_message }}</p>
+      <div v-if="documentSource" class="in-section">
+        <div class="in-grow" style="margin-bottom:12px">
+          <TrButton :variant="artworkView === 'preview' ? 'primary' : 'secondary'" :aria-pressed="artworkView === 'preview'" @click="artworkView = 'preview'">HTML 预览</TrButton>
+          <TrButton :variant="artworkView === 'source' ? 'primary' : 'secondary'" :aria-pressed="artworkView === 'source'" @click="artworkView = 'source'">查看源码</TrButton>
+        </div>
+        <HtmlPreview v-if="artworkView === 'preview'" :html="documentSource" :title="`${detail.model} 的 HTML 作品`" />
+        <pre v-else class="in-prompt in-source">{{ documentSource }}</pre>
+        <p class="in-sub" style="margin-top:8px">作品在隔离画布内运行，外部资源和网络接口受到限制。</p>
+      </div>
+      <div v-else-if="detail.benchmark === 'drawing' && !isActive(detail)" class="in-section">
+        <p class="in-sub">该次检测没有保留作品，或作品已被保留规则清理。</p>
+      </div>
       <div v-if="detail.assessment_reason" class="in-section">
         <h3>评价说明</h3>
         <p class="in-prompt">{{ detail.assessment_reason }}</p>
@@ -929,25 +846,12 @@ onBeforeUnmount(() => {
         <p class="in-prompt">{{ detail.answer }}</p>
       </div>
       <div v-if="detail.question" class="in-section">
-        <h3>题目</h3>
+        <h3>{{ detail.benchmark === 'drawing' ? '画图提示词' : '题目' }}</h3>
         <p class="in-prompt">{{ detail.question }}</p>
-      </div>
-      <div v-if="documentSource" class="in-section">
-        <h3>作品</h3>
-        <div class="in-grow" style="margin-bottom:12px">
-          <TrButton :aria-pressed="artworkView === 'preview'" @click="artworkView = 'preview'">HTML 预览</TrButton>
-          <TrButton :aria-pressed="artworkView === 'source'" @click="artworkView = 'source'">查看源码</TrButton>
-        </div>
-        <HtmlPreview v-if="artworkView === 'preview'" :html="documentSource" :title="`${detail.model} 的 HTML 作品`" />
-        <pre v-else class="in-prompt">{{ documentSource }}</pre>
-        <p class="in-sub" style="margin-top:8px">作品在隔离画布内运行，外部资源和网络接口受到限制。</p>
-      </div>
-      <div v-else-if="detail && isActive(detail) === false" class="in-section">
-        <p class="in-sub">该次检测没有保留作品，或作品已被保留规则清理。</p>
       </div>
     </div>
     <div class="in-dialog-foot">
-      <span class="in-sub">响应不包含 Key 或远端任务编号。</span>
+      <span class="in-sub" role="status">{{ failure || notice || '结果仅反映本次检测表现。' }}</span>
       <div class="in-grow">
         <TrButton v-if="documentSource" @click="copySource">复制 HTML</TrButton>
         <TrButton v-if="documentSource" @click="downloadSource">下载 HTML</TrButton>

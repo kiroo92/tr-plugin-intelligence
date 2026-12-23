@@ -56,6 +56,7 @@ export interface ConfigView {
   latest?: Run
   latest_judged?: Run
   history: Run[]
+  extra_artwork?: Run[]
   pass_rate?: number
   judged: number
   active: boolean

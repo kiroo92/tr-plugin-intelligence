@@ -561,6 +561,9 @@ type configView struct {
 	PassRate     *int    `json:"pass_rate,omitempty"`
 	Judged       int     `json:"judged"`
 	Active       bool    `json:"active"`
+	// Retained artwork can outlive an unsuccessful assessment. Keep these
+	// summaries separate so they never affect the strip or pass rate.
+	ExtraArtwork []*Run `json:"extra_artwork,omitempty"`
 	// RateMultiplier mirrors the group's current billing multiplier so the card
 	// header can show it without a second lookup.
 	RateMultiplier float64 `json:"rate_multiplier"`
@@ -590,6 +593,9 @@ func (plugin *Plugin) buildConfigView(ctx context.Context, config *Config) (conf
 			view.Active = true
 		}
 		if !run.Judged() {
+			if run.HasHTML {
+				view.ExtraArtwork = append(view.ExtraArtwork, run.summary())
+			}
 			continue
 		}
 		judged++
