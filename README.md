@@ -28,13 +28,13 @@
 - 名称：模型生成效果监测 · kiroo92
 - 插件 ID：`moonup.intelligence`
 - 来源 URL：`https://github.com/kiroo92/tr-plugin-intelligence/releases/latest/download/index.json`
-- Ed25519 公钥：`/xRos0dV8zLsy9dHOxnpWeNXstJ988e/8v79AFqh8As=`
+- Ed25519 公钥：`czRkqKT0mDj8aoZuo5NZXfofGZGXCNJdJrCiLUpcrAs=`
 - 发布页：https://github.com/kiroo92/tr-plugin-intelligence/releases
 - [v0.1.4 固定版本下载](https://github.com/kiroo92/tr-plugin-intelligence/releases/tag/v0.1.4) · [版本索引](https://github.com/kiroo92/tr-plugin-intelligence/releases/download/v0.1.4/index.json) · [独立签名](https://github.com/kiroo92/tr-plugin-intelligence/releases/download/v0.1.4/index.json.sig)
 
 用户页地址为 `/ext/moonup.intelligence`，管理页地址为 `/admin/ext/moonup.intelligence`，由插件声明的 ID 生成。v0.1.4 沿用 v0.1.3 的插件 ID，已安装 v0.1.3 的站点可以直接更新。更早版本需要安装为 `moonup.intelligence`，旧 ID 下的配置和历史不会自动转入，请停用旧安装后配置新安装。
 
-从 v0.1.2 起使用上述公钥。已有插件来源需先在宿主中替换 Ed25519 公钥，再刷新来源；来源 URL 保持不变。私钥保存在服务器用户配置目录，不进入仓库或发行包。
+从 v0.1.2 起使用上述公钥。已有插件来源需先在宿主中替换 Ed25519 公钥，再刷新来源；来源 URL 保持不变。私钥保存在发布者本机的 TokenRouter 用户配置目录，不进入仓库或发行包。
 
 索引附带独立的 `index.json.sig`；安装包使用固定版本下载地址并校验 SHA256。发布时先上传完整草稿、下载核对后公开；同版本资产不替换，更新应递增插件版本。
 
