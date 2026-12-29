@@ -54,6 +54,12 @@ var remoteErrorMessages = map[string]string{
 	"model":                "模型不存在或不可用，请检查模型名称和分组支持范围",
 	"transport":            "检测服务无法连接模型接口",
 	"upstream":             "模型接口服务异常，请稍后重试",
+	"output_truncated":     "画图输出达到上游 Token 上限，内容被截断，未提交评分。请检查线路的输出限制或精简提示词",
+	"output_incomplete":    "画图响应未正常结束，未提交评分。请检查上游状态或连接是否中断",
+	"output_filtered":      "上游内容过滤导致画图输出中止，未提交评分",
+	"html_incomplete":      "画图结果缺少完整的 HTML 或 body 标签，可能被截断，未提交评分",
+	"generation_too_large": "画图响应过大，单条事件或输出文本超过 4 MiB，未提交评分",
+	"html_too_large":       "画图作品超过评分服务的 2 MiB 上限，未提交评分",
 	"remote_error":         "检测服务报告执行失败，未提供可安全展示的具体原因",
 }
 

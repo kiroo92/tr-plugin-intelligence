@@ -802,7 +802,7 @@ onBeforeUnmount(() => {
             <span>{{ fullText(observationTime(entry)) }} · {{ durationText(entry.duration_ms) }}</span>
           </div>
           <div class="in-run-stat">
-            <template v-if="judged(entry)">首字 {{ durationText(entry.first_token_ms) }}<br>{{ tokenText(entry) }} tokens</template>
+            <template v-if="judged(entry) || entry.output_tokens != null">首字 {{ durationText(entry.first_token_ms) }}<br>{{ tokenText(entry) }} tokens</template>
             <template v-else>{{ phaseLabel[entry.phase] ?? '—' }}</template>
           </div>
           <TrButton :disabled="busy" @click="openRun(entry.id)">{{ entry.has_html ? 'HTML 预览' : '查看详情' }}</TrButton>

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,8 +9,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+// Exercise the same streaming reader used by the HTTP client.
+func parseGeneration(raw []byte, protocol string) (*drawingResult, error) {
+	result := &drawingResult{}
+	err := result.read(bytes.NewReader(raw), protocol, time.Now())
+	return result, err
+}
 
 // TestExtractHTML checks that a document is isolated from surrounding prose and
 // that an incomplete envelope is rejected.
@@ -112,10 +122,9 @@ func TestGenerateRequestsBothProtocols(t *testing.T) {
 	cases := []struct {
 		protocol string
 		path     string
-		field    string
 	}{
-		{"responses", "/responses", "max_output_tokens"},
-		{"chat_completions", "/chat/completions", "max_completion_tokens"},
+		{"responses", "/responses"},
+		{"chat_completions", "/chat/completions"},
 	}
 	for _, test := range cases {
 		t.Run(test.protocol, func(t *testing.T) {
@@ -153,11 +162,138 @@ func TestGenerateRequestsBothProtocols(t *testing.T) {
 			if authorization != "Bearer sk-test-key" {
 				t.Fatalf("authorization = %q", authorization)
 			}
-			if _, ok := body[test.field]; !ok {
-				t.Fatalf("payload is missing %q: %v", test.field, body)
+			for _, name := range []string{"max_output_tokens", "max_completion_tokens", "max_tokens"} {
+				if _, ok := body[name]; ok {
+					t.Fatalf("unexpected output limit %s", name)
+				}
 			}
 			if body["stream"] != true {
 				t.Fatal("payload did not request streaming")
+			}
+		})
+	}
+}
+
+func TestGenerationDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ name, protocol, raw, code string }{
+		{"responses JSON", "responses", `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":8192}}`, "output_truncated"},
+		{"explicit limit error", "responses", `data: {"type":"response.failed","response":{"error":{"code":"max_output_tokens_exceeded","message":"sensitive-value"}}}`, "output_truncated"},
+		{"nested incomplete", "responses", `data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`, "output_truncated"},
+		{"named SSE", "responses", "event: response.incomplete\n" + `data: {"incomplete_details":{"reason":"max_tokens"}}`, "output_truncated"},
+		{"incomplete final object", "responses", `data: {"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, "output_truncated"},
+		{"chat JSON", "chat_completions", `{"choices":[{"finish_reason":"length","message":{"content":"<html><body>cut</body></html>"}}]}`, "output_truncated"},
+		{"chat SSE", "chat_completions", `data: {"choices":[{"index":1,"finish_reason":"stop"},{"index":0,"finish_reason":"length"}]}`, "output_truncated"},
+		{"unknown reason", "responses", `data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"sensitive-value"}}}`, "output_incomplete"},
+		{"missing terminal", "responses", `data: {"type":"response.output_text.delta","delta":"<html><body>ok</body></html>"}`, "output_incomplete"},
+		{"missing HTML", "chat_completions", `{"choices":[{"finish_reason":"stop","message":{"content":"<html><body>cut"}}]}`, "html_incomplete"},
+		{"filtered", "responses", `{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}`, "output_filtered"},
+		{"no guess at 8192", "responses", `{"status":"incomplete","usage":{"output_tokens":8192}}`, "output_incomplete"},
+		{"invalid SSE", "responses", `data: {"type":"response.compl`, "output_incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := parseGeneration([]byte(tc.raw), tc.protocol)
+			code, message := failureFields(err)
+			if code != tc.code || isRetryable(err) || result.HTML != "" || strings.Contains(message, "sensitive-value") {
+				t.Fatalf("unexpected generation result: code=%q, error=%v", code, err)
+			}
+		})
+	}
+}
+
+func TestBufferedGenerationBeyondOldLimit(t *testing.T) {
+	const document = "<html><body>ok</body></html>"
+	for protocol, raw := range map[string]string{
+		"responses": `{
+			"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<html><body>ok</body></html>"}]}],
+			"usage":{"output_tokens":33000}
+		}`,
+		"chat_completions": `{"choices":[{"index":0,"finish_reason":"stop","message":{"content":"<html><body>ok</body></html>"}}],"usage":{"completion_tokens":33000}}`,
+	} {
+		result, err := parseGeneration([]byte(raw), protocol)
+		if err != nil || result.HTML != document || result.OutputTokens == nil || *result.OutputTokens != 33000 {
+			t.Fatalf("%s: complete response lost document or usage: %v", protocol, err)
+		}
+	}
+}
+
+func TestLongGenerationDiscardsSSEOverhead(t *testing.T) {
+	var raw strings.Builder
+	raw.WriteString(`data: {"type":"response.output_text.delta","delta":"<html><body>"}` + "\n")
+	line := `data: {"type":"response.output_text.delta","delta":"abc","metadata":"` + strings.Repeat("x", 300) + `"}` + "\n\n"
+	raw.WriteString(strings.Repeat(line, 13000))
+	raw.WriteString(`data: {"type":"response.output_text.delta","delta":"</body></html>"}` + "\n")
+	raw.WriteString(`data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":13000}}}`)
+	var result drawingResult
+	err := result.read(strings.NewReader(raw.String()), "responses", time.Now())
+	if raw.Len() <= maxResponseBytes || err != nil || result.OutputTokens == nil || *result.OutputTokens != 13000 ||
+		result.FirstTokenMS == nil || result.HTML != "<html><body>"+strings.Repeat("abc", 13000)+"</body></html>" {
+		t.Fatalf("long stream lost its document or usage: %v", err)
+	}
+}
+
+func TestGenerationSizeGuards(t *testing.T) {
+	for _, tc := range []struct{ raw, code string }{
+		{"data: " + strings.Repeat("x", maxResponseBytes), "generation_too_large"},
+		{strings.Repeat(`data: {"type":"response.output_text.delta","delta":"`+strings.Repeat("x", 1<<20)+`"}`+"\n", 5), "generation_too_large"},
+		{`{"choices":[{"finish_reason":"stop","message":{"content":"<html><body>` + strings.Repeat("x", maxHTMLBytes) + `</body></html>"}}]}`, "html_too_large"},
+	} {
+		protocol := "responses"
+		if strings.HasPrefix(tc.raw, "{") {
+			protocol = "chat_completions"
+		}
+		result, err := parseGeneration([]byte(tc.raw), protocol)
+		if code, _ := failureFields(err); code != tc.code || result.HTML != "" || isRetryable(err) {
+			t.Fatalf("want %s, got %v", tc.code, err)
+		}
+	}
+}
+
+// A paid, HTTP 200 truncation must remain a single diagnostic, even if the
+// gateway supplies usage after the finish reason or partial HTML looks valid.
+func TestTruncationStopsBeforeAssessment(t *testing.T) {
+	for _, protocol := range []string{"responses", "chat_completions"} {
+		t.Run(protocol, func(t *testing.T) {
+			fixture := newFixture(t, strings.Repeat("k", masterKeyMinLength))
+			p := fixture.plugin
+			p.cancel()
+			p.workers.Wait()
+			var requests, scores atomic.Int32
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if protocol == "responses" {
+					fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"<html><body>partial"}`)
+					fmt.Fprintln(w, `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":8192}}}`)
+				} else {
+					fmt.Fprintln(w, `data: {"choices":[{"index":0,"delta":{"content":"<html><body>partial</body></html>"},"finish_reason":"length"}]}`)
+					fmt.Fprintln(w, `data: {"choices":[],"usage":{"completion_tokens":8192}}`)
+					fmt.Fprintln(w, "data: [DONE]")
+				}
+			}))
+			defer gateway.Close()
+			scorer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				scores.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+			}))
+			defer scorer.Close()
+			p.remote.Store(newRemoteClient(scorer.URL))
+			ctx := context.Background()
+			config := &Config{ID: 1, GroupID: 12, Model: "gpt-6.3-astra", Protocol: protocol, Benchmark: BenchmarkDrawing, BaseURL: gateway.URL}
+			run, err := p.enqueueRun(ctx, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.runDrawing(ctx, run, config, "test-key")
+			stored, err := p.getRun(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status != StatusFailed || stored.Verdict != VerdictError || stored.ErrorCode != "output_truncated" || !strings.Contains(stored.ErrorMessage, "截断") ||
+				stored.HasHTML || stored.OutputTokens == nil || *stored.OutputTokens != 8192 || stored.DurationMS == nil || stored.GenerationTries != 1 || stored.AssessmentTries != 0 || requests.Load() != 1 || scores.Load() != 0 {
+				t.Fatalf("wrong diagnostic: %s/%s, requests=%d assessments=%d", stored.Verdict, stored.ErrorCode, requests.Load(), scores.Load())
+			}
+			view, err := p.buildConfigView(ctx, config)
+			if err != nil || len(view.History) != 0 || view.PassRate != nil || view.LatestJudged != nil || view.Latest.ErrorCode != "output_truncated" {
+				t.Fatalf("bad result projection: %v", err)
 			}
 		})
 	}

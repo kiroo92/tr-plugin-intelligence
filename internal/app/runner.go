@@ -200,27 +200,43 @@ func (plugin *Plugin) runDrawing(ctx context.Context, run *Run, config *Config, 
 		prompt = defaultPrompt
 	}
 	client := plugin.drawing.Load()
+	// Long outputs may need more than five minutes. Share the remaining
+	// observation window across all attempts, including retry delays.
+	generationCtx, cancel := context.WithTimeout(ctx, plugin.deadline(run).Sub(plugin.now()))
+	defer cancel()
 	var generated *drawingResult
 	delay := 15 * time.Second
 	attempt := run.GenerationTries
 	for attempt < generationAttempts {
+		if err := generationCtx.Err(); err != nil {
+			plugin.failRun(ctx, run, classifyTransport(err), key)
+			return
+		}
 		attempt++
 		run.GenerationTries = attempt
 		run.Phase = PhaseGenerating
 		if err := plugin.persist(ctx, run); err != nil {
 			return
 		}
-		result, err := client.generate(ctx, config, key, prompt)
+		result, err := client.generate(generationCtx, config, key, prompt)
+		retry := err != nil && isRetryable(err) && attempt < generationAttempts && generationCtx.Err() == nil
+		if result != nil && !retry {
+			run.InputTokens = result.InputTokens
+			run.OutputTokens = result.OutputTokens
+			run.ReasoningTokens = result.ReasoningTokens
+			run.DurationMS = &result.DurationMS
+			run.FirstTokenMS = result.FirstTokenMS
+		}
 		if err == nil {
 			generated = result
 			break
 		}
-		if !isRetryable(err) || attempt >= generationAttempts || plugin.now().After(plugin.deadline(run)) {
+		if !retry {
 			plugin.failRun(ctx, run, err, key)
 			return
 		}
-		if !sleepContext(ctx, delay) {
-			plugin.finish(ctx, run, StatusCancelled, VerdictUnknown, "cancelled", "插件停止，本次检测已取消")
+		if !sleepContext(generationCtx, delay) {
+			plugin.failRun(ctx, run, classifyTransport(generationCtx.Err()), key)
 			return
 		}
 		delay *= 2
@@ -231,11 +247,6 @@ func (plugin *Plugin) runDrawing(ctx context.Context, run *Run, config *Config, 
 	}
 	run.Question = redact(prompt, key)
 	run.HTML = generated.HTML
-	run.InputTokens = generated.InputTokens
-	run.OutputTokens = generated.OutputTokens
-	run.ReasoningTokens = generated.ReasoningTokens
-	run.DurationMS = &generated.DurationMS
-	run.FirstTokenMS = generated.FirstTokenMS
 	run.Phase = PhaseGenerated
 	if err := plugin.persist(ctx, run); err != nil {
 		return

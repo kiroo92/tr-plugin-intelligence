@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "moonup.intelligence",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "apiVersion": 1,
   "minHostVersion": "0.7.3",
   "name": {

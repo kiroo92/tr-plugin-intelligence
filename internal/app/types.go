@@ -53,8 +53,6 @@ const (
 	maxModelBytes    = 256
 	maxBaseURLBytes  = 2048
 
-	// generationMaxOutputTokens bounds one drawing request on either protocol.
-	generationMaxOutputTokens = 8192
 	// generationAttempts bounds chargeable gateway submissions per task.
 	generationAttempts = 3
 	// assessmentAttempts bounds classifier submissions per task.

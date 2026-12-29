@@ -78,6 +78,11 @@ function open(id: string, mode?: 'source'): void {
         <strong :class="tone">{{ status }}</strong>
         <p v-if="!latest">等待首次检测</p>
         <p v-else-if="view.active">{{ phaseLabel[latest.phase] || '正在检测' }}</p>
+        <p v-else-if="latest.error_code === 'output_truncated'">上游达到 Token 上限，输出被截断</p>
+        <p v-else-if="latest.error_code === 'output_incomplete'">上游响应未正常结束</p>
+        <p v-else-if="latest.error_code === 'html_incomplete'">未生成完整 HTML</p>
+        <p v-else-if="latest.error_code === 'output_filtered'">上游内容过滤中止了生成</p>
+        <p v-else-if="latest.error_code === 'html_too_large' || latest.error_code === 'generation_too_large'">作品或响应超出大小上限</p>
         <p v-else-if="!judged(latest)">本次未计入通过率</p>
         <p v-else>{{ benchmarkLabel[config.benchmark] }}测试 · {{ clockText(observationTime(latest)) }}</p>
       </div>

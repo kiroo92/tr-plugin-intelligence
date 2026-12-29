@@ -47,14 +47,15 @@ type drawingClient struct {
 // cannot be forwarded to another origin.
 func newDrawingClient() *drawingClient {
 	return &drawingClient{http: &http.Client{
-		Timeout: 5 * time.Minute,
+		Timeout: observationWindow,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}}
 }
 
-// drawingResult is one completed generation with its measurements.
+// drawingResult retains measurements for incomplete generations too. Only
+// successfully terminated documents have HTML.
 type drawingResult struct {
 	HTML            string
 	InputTokens     *int64
@@ -67,26 +68,18 @@ type drawingResult struct {
 // generate requests one document. The prompt is required; an empty prompt is
 // replaced by the caller with the default instruction.
 func (client *drawingClient) generate(ctx context.Context, config *Config, key, prompt string) (*drawingResult, error) {
+	// Let the gateway and model decide the output budget for both protocols.
 	path := "/responses"
-	payload := map[string]any{
-		"model":             config.Model,
-		"stream":            true,
-		"max_output_tokens": generationMaxOutputTokens,
-		"store":             false,
-	}
+	payload := map[string]any{"model": config.Model, "stream": true}
 	if config.Protocol == "chat_completions" {
 		path = "/chat/completions"
-		payload = map[string]any{
-			"model":                 config.Model,
-			"stream":                true,
-			"messages":              []map[string]string{{"role": "user", "content": prompt}},
-			"max_completion_tokens": generationMaxOutputTokens,
-			"stream_options":        map[string]bool{"include_usage": true},
-		}
+		payload["messages"] = []map[string]string{{"role": "user", "content": prompt}}
+		payload["stream_options"] = map[string]bool{"include_usage": true}
 		if config.ReasoningEffort != "" {
 			payload["reasoning_effort"] = config.ReasoningEffort
 		}
 	} else {
+		payload["store"] = false
 		payload["input"] = prompt
 		if config.ReasoningEffort != "" {
 			payload["reasoning"] = map[string]string{"effort": config.ReasoningEffort}
@@ -118,77 +111,216 @@ func (client *drawingClient) generate(ctx context.Context, config *Config, key, 
 	if response.StatusCode != http.StatusOK {
 		return nil, classifyHTTP(response)
 	}
-	raw, firstToken, err := readGenerationBody(response.Body, started)
-	if err != nil {
-		return nil, err
-	}
-	result, err := parseGeneration(raw, config.Protocol)
-	if err != nil {
-		return nil, err
-	}
+	result := &drawingResult{}
+	err = result.read(response.Body, config.Protocol, started)
 	result.DurationMS = time.Since(started).Milliseconds()
-	result.FirstTokenMS = firstToken
-	return result, nil
+	return result, err
 }
 
-// readGenerationBody buffers a bounded response while recording the arrival of
-// the first nonempty content delta. Heartbeats and lifecycle events do not
-// count, so a slow first token stays distinguishable from total duration.
-func readGenerationBody(source io.Reader, started time.Time) ([]byte, *int64, error) {
-	reader := bufio.NewReader(io.LimitReader(source, maxResponseBytes+1))
-	var body bytes.Buffer
-	var firstToken *int64
-	for {
-		line, err := reader.ReadString('\n')
-		_, _ = body.WriteString(line)
-		if body.Len() > maxResponseBytes {
-			return nil, nil, &remoteFailure{Category: "remote_error"}
-		}
-		if firstToken == nil && strings.HasPrefix(line, "data:") {
-			if contentDelta(strings.TrimSpace(strings.TrimPrefix(line, "data:"))) {
-				elapsed := time.Since(started).Milliseconds()
-				firstToken = &elapsed
-			}
-		}
-		if err == io.EOF {
-			return body.Bytes(), firstToken, nil
-		}
-		if err != nil {
-			return nil, nil, &remoteFailure{Category: "transport", Retryable: true}
-		}
-	}
-}
+// read bounds one JSON document or SSE line and the accumulated output text.
+// A long stream can have many MiB of repeated event metadata. Discard each
+// event after processing it instead of keeping a copy of the entire stream.
+func (result *drawingResult) read(source io.Reader, protocol string, started time.Time) error {
+	scanner := bufio.NewScanner(source)
+	scanner.Buffer(make([]byte, 4096), maxResponseBytes+2)
+	var text strings.Builder
+	var buffered bytes.Buffer
+	var eventType, finish string
+	var usage map[string]any
+	chat := protocol == "chat_completions"
+	defer func() { result.recordUsage(usage, chat) }()
 
-// contentDelta reports whether one event line carries nonempty model text or
-// reasoning text on either protocol.
-func contentDelta(data string) bool {
-	if data == "" || data == "[DONE]" {
-		return false
-	}
-	var event map[string]any
-	if json.Unmarshal([]byte(data), &event) != nil {
-		return false
-	}
-	if choices, ok := event["choices"].([]any); ok {
-		for _, item := range choices {
-			choice, ok := item.(map[string]any)
-			if !ok {
-				continue
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) > maxResponseBytes {
+			return &remoteFailure{Category: "generation_too_large"}
+		}
+		if buffered.Len() > 0 || bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+			if buffered.Len()+len(line) > maxResponseBytes {
+				return &remoteFailure{Category: "generation_too_large"}
 			}
-			if index, ok := choice["index"].(float64); ok && index != 0 {
-				continue
+			buffered.Write(line)
+			buffered.WriteByte('\n')
+			continue
+		}
+		if len(line) == 0 {
+			eventType = ""
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("event:")) {
+			eventType = strings.TrimSpace(string(line[6:]))
+			continue
+		}
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		data := bytes.TrimSpace(line[5:])
+		if bytes.Equal(data, []byte("[DONE]")) {
+			break
+		}
+		if len(data) == 0 {
+			continue
+		}
+		var event map[string]any
+		if json.Unmarshal(data, &event) != nil {
+			return &remoteFailure{Category: "output_incomplete"}
+		}
+		if failure := event["error"]; failure != nil {
+			usage, _ = event["usage"].(map[string]any)
+			return failureToRemote(failure)
+		}
+		if result.FirstTokenMS == nil && contentDelta(event) {
+			elapsed := time.Since(started).Milliseconds()
+			result.FirstTokenMS = &elapsed
+		}
+		if chat {
+			// A final usage-only chunk often follows finish_reason=length.
+			if reported, ok := event["usage"].(map[string]any); ok {
+				usage = reported
 			}
-			delta, ok := choice["delta"].(map[string]any)
-			if !ok {
-				continue
+			if finish == "" {
+				choice := firstChatChoice(event)
+				delta, _ := choice["delta"].(map[string]any)
+				content, _ := delta["content"].(string)
+				text.WriteString(content)
+				finish, _ = choice["finish_reason"].(string)
 			}
-			for _, field := range []string{"content", "reasoning_content", "reasoning"} {
-				if text, ok := delta[field].(string); ok && text != "" {
-					return true
+		} else {
+			kind, _ := event["type"].(string)
+			if kind == "" {
+				kind = eventType
+			}
+			switch kind {
+			case "response.output_text.delta":
+				delta, _ := event["delta"].(string)
+				text.WriteString(delta)
+			case "response.completed", "response.incomplete", "response.failed":
+				response, _ := event["response"].(map[string]any)
+				if response == nil {
+					response = event
 				}
+				usage, _ = response["usage"].(map[string]any)
+				if err := checkResponse(response, kind); err != nil {
+					return err
+				}
+				// The completed object can repeat text already streamed as deltas.
+				if output := responsesOutput(response); output != "" {
+					return result.setHTML(output)
+				}
+				return result.setHTML(text.String())
+			case "error":
+				return failureToRemote(event)
 			}
 		}
-		return false
+		if text.Len() > maxResponseBytes {
+			return &remoteFailure{Category: "generation_too_large"}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return &remoteFailure{Category: "generation_too_large"}
+		}
+		if errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
+		if finish != "" && finish != "stop" {
+			return incompleteGeneration(finish)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &remoteFailure{Category: "timeout"}
+		}
+		if finish == "" && text.Len() == 0 && result.FirstTokenMS == nil && buffered.Len() == 0 {
+			return classifyTransport(err)
+		}
+		return &remoteFailure{Category: "output_incomplete"}
+	}
+	if buffered.Len() > 0 {
+		var data map[string]any
+		if json.Unmarshal(buffered.Bytes(), &data) != nil {
+			return &remoteFailure{Category: "output_incomplete"}
+		}
+		usage, _ = data["usage"].(map[string]any)
+		if failure := data["error"]; failure != nil {
+			return failureToRemote(failure)
+		}
+		if !chat {
+			if err := checkResponse(data, ""); err != nil {
+				return err
+			}
+			return result.setHTML(responsesOutput(data))
+		}
+		choice := firstChatChoice(data)
+		message, _ := choice["message"].(map[string]any)
+		content, _ := message["content"].(string)
+		text.WriteString(content)
+		finish, _ = choice["finish_reason"].(string)
+	}
+	if !chat || finish != "stop" {
+		return incompleteGeneration(finish)
+	}
+	return result.setHTML(text.String())
+}
+
+// A complete-looking document cannot override an explicit truncation signal.
+func checkResponse(response map[string]any, kind string) error {
+	details, _ := response["incomplete_details"].(map[string]any)
+	if reason, _ := details["reason"].(string); reason != "" {
+		return incompleteGeneration(reason)
+	}
+	if response["error"] != nil || kind == "response.failed" || response["status"] == "failed" {
+		return failureToRemote(response["error"])
+	}
+	if kind == "response.incomplete" || response["status"] != "completed" {
+		return &remoteFailure{Category: "output_incomplete"}
+	}
+	return nil
+}
+
+// Unknown interruptions do not prove a token limit. Never echo upstream text.
+func incompleteGeneration(reason string) error {
+	switch reason {
+	case "length", "max_output_tokens", "max_tokens", "max_completion_tokens", "max_output_tokens_exceeded":
+		return &remoteFailure{Category: "output_truncated"}
+	case "content_filter":
+		return &remoteFailure{Category: "output_filtered"}
+	default:
+		return &remoteFailure{Category: "output_incomplete"}
+	}
+}
+
+func (result *drawingResult) setHTML(text string) error {
+	html := extractHTML(text)
+	if html == "" {
+		return &remoteFailure{Category: "html_incomplete"}
+	}
+	if len(html) > maxHTMLBytes {
+		return &remoteFailure{Category: "html_too_large"}
+	}
+	result.HTML = html
+	return nil
+}
+
+// The same choice must supply the document and its finish reason.
+func firstChatChoice(data map[string]any) map[string]any {
+	choices, _ := data["choices"].([]any)
+	for _, item := range choices {
+		choice, _ := item.(map[string]any)
+		if index, ok := choice["index"].(float64); !ok || index == 0 {
+			return choice
+		}
+	}
+	return nil
+}
+
+// Track the first text or reasoning delta, excluding heartbeat events.
+func contentDelta(event map[string]any) bool {
+	if choice := firstChatChoice(event); choice != nil {
+		delta, _ := choice["delta"].(map[string]any)
+		for _, field := range []string{"content", "reasoning_content", "reasoning"} {
+			if text, ok := delta[field].(string); ok && text != "" {
+				return true
+			}
+		}
 	}
 	switch event["type"] {
 	case "response.output_text.delta", "response.reasoning_text.delta",
@@ -199,105 +331,9 @@ func contentDelta(data string) bool {
 	return false
 }
 
-// parseGeneration decodes complete JSON or a terminated event stream. A stream
-// needs a successful terminal event, and a buffered object needs a completed
-// status, before its text can be extracted.
-func parseGeneration(raw []byte, protocol string) (*drawingResult, error) {
-	var text strings.Builder
-	var usage map[string]any
-	complete := false
-	if json.Valid(raw) {
-		var data map[string]any
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return nil, &remoteFailure{Category: "remote_error"}
-		}
-		if failure, ok := data["error"]; ok && failure != nil {
-			return nil, failureToRemote(failure)
-		}
-		usage, _ = data["usage"].(map[string]any)
-		if protocol == "chat_completions" {
-			text.WriteString(chatMessage(data))
-			complete = chatFinished(data)
-		} else {
-			text.WriteString(responsesOutput(data))
-			complete = data["status"] == "completed"
-			if data["error"] != nil {
-				complete = false
-			}
-		}
-	} else {
-		scanner := bufio.NewScanner(bytes.NewReader(raw))
-		scanner.Buffer(make([]byte, 4096), maxResponseBytes)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data == "" || data == "[DONE]" {
-				continue
-			}
-			var event map[string]any
-			if err := json.Unmarshal([]byte(data), &event); err != nil {
-				return nil, &remoteFailure{Category: "remote_error"}
-			}
-			if failure := event["error"]; failure != nil {
-				return nil, failureToRemote(failure)
-			}
-			if protocol == "chat_completions" {
-				appendChatDelta(&text, event)
-				if finished, ok := chatFinishedState(event); ok {
-					complete = finished
-				}
-				if reported, ok := event["usage"].(map[string]any); ok {
-					usage = reported
-				}
-				continue
-			}
-			switch event["type"] {
-			case "response.output_text.delta":
-				if delta, ok := event["delta"].(string); ok {
-					text.WriteString(delta)
-				}
-			case "response.completed":
-				response, _ := event["response"].(map[string]any)
-				complete = response != nil && response["status"] == "completed" && response["error"] == nil
-				if reported, ok := response["usage"].(map[string]any); ok {
-					usage = reported
-				}
-				if output := responsesOutput(response); output != "" {
-					// The completed object repeats text already streamed as deltas.
-					text.Reset()
-					text.WriteString(output)
-				}
-			case "response.failed":
-				response, _ := event["response"].(map[string]any)
-				if response != nil {
-					return nil, failureToRemote(response["error"])
-				}
-				return nil, &remoteFailure{Category: "remote_error"}
-			case "error":
-				return nil, failureToRemote(event)
-			case "response.incomplete":
-				return nil, &remoteFailure{Category: "remote_error"}
-			}
-		}
-		if scanner.Err() != nil {
-			return nil, &remoteFailure{Category: "transport", Retryable: true}
-		}
-	}
-	if !complete {
-		return nil, &remoteFailure{Category: "remote_error"}
-	}
-	html := extractHTML(text.String())
-	if html == "" {
-		return nil, &remoteFailure{Category: "remote_error"}
-	}
-	if len(html) > maxHTMLBytes {
-		return nil, &remoteFailure{Category: "remote_error"}
-	}
-	result := &drawingResult{HTML: html}
-	if protocol == "chat_completions" {
+// Preserve reported usage even when the gateway stopped before completing HTML.
+func (result *drawingResult) recordUsage(usage map[string]any, chat bool) {
+	if chat {
 		result.InputTokens = numericToken(usage["prompt_tokens"])
 		result.OutputTokens = numericToken(usage["completion_tokens"])
 		if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
@@ -310,65 +346,6 @@ func parseGeneration(raw []byte, protocol string) (*drawingResult, error) {
 			result.ReasoningTokens = numericToken(details["reasoning_tokens"])
 		}
 	}
-	return result, nil
-}
-
-// chatMessage reads the assistant text of a buffered chat completion.
-func chatMessage(data map[string]any) string {
-	choices, _ := data["choices"].([]any)
-	if len(choices) == 0 {
-		return ""
-	}
-	choice, _ := choices[0].(map[string]any)
-	if choice == nil {
-		return ""
-	}
-	message, _ := choice["message"].(map[string]any)
-	content, _ := message["content"].(string)
-	return content
-}
-
-// chatFinished reports whether a buffered chat completion ended normally.
-func chatFinished(data map[string]any) bool {
-	choices, _ := data["choices"].([]any)
-	if len(choices) == 0 {
-		return false
-	}
-	choice, _ := choices[0].(map[string]any)
-	return choice != nil && choice["finish_reason"] == "stop"
-}
-
-// appendChatDelta adds streamed content from one chat event.
-func appendChatDelta(text *strings.Builder, event map[string]any) {
-	choices, _ := event["choices"].([]any)
-	for _, item := range choices {
-		choice, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if index, ok := choice["index"].(float64); ok && index != 0 {
-			continue
-		}
-		delta, _ := choice["delta"].(map[string]any)
-		if content, ok := delta["content"].(string); ok {
-			text.WriteString(content)
-		}
-	}
-}
-
-// chatFinishedState reports the finish state carried by a chat event.
-func chatFinishedState(event map[string]any) (bool, bool) {
-	choices, _ := event["choices"].([]any)
-	for _, item := range choices {
-		choice, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if reason, ok := choice["finish_reason"].(string); ok && reason != "" {
-			return reason == "stop", true
-		}
-	}
-	return false, false
 }
 
 // responsesOutput joins assistant output text from a Responses object.
@@ -403,6 +380,9 @@ func failureToRemote(value any) error {
 			category = detected
 		}
 	case map[string]any:
+		if code, _ := typed["code"].(string); code == "max_output_tokens_exceeded" || code == "max_output_tokens" || code == "length" {
+			return incompleteGeneration(code)
+		}
 		for _, field := range []string{"code", "type"} {
 			if text, ok := typed[field].(string); ok {
 				if detected := categoryFromMessage(text); detected != "" {

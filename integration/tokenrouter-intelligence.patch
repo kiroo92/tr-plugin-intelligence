@@ -1,0 +1,223 @@
+diff --git a/frontend/src/api/__tests__/pluginPaths.spec.ts b/frontend/src/api/__tests__/pluginPaths.spec.ts
+--- a/frontend/src/api/__tests__/pluginPaths.spec.ts
++++ b/frontend/src/api/__tests__/pluginPaths.spec.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from 'vitest'
+-import { isPluginApiPath, pluginApiPath } from '../pluginPaths'
++import { installedPluginId, isPluginApiPath, pluginApiPath, pluginPagePath } from '../pluginPaths'
+
+ // pluginPaths.spec.ts checks contribution namespace construction and native-client
+ // classification. Cases cover valid plugin identities, encoded traversal, authority
+@@ -7,6 +7,21 @@
+ // unrelated native API responses.
+
+ describe('plugin contribution paths', () => {
++  // Both page audiences use the short path, but the API keeps its qualified ID.
++  it('maps only the exact model monitor page segment', () => {
++    expect(pluginPagePath('/ext/moonup.intelligence')).toBe('/ext/intelligence')
++    expect(pluginPagePath('/admin/ext/moonup.intelligence')).toBe('/admin/ext/intelligence')
++    expect(pluginPagePath('/ext/moonup.intelligence/history')).toBe('/ext/intelligence/history')
++    expect(pluginPagePath('/ext/moonup.intelligence2')).toBe('/ext/moonup.intelligence2')
++    expect(pluginPagePath('/ext/other.intelligence')).toBe('/ext/other.intelligence')
++    expect(installedPluginId('moonup.intelligence')).toBe('moonup.intelligence')
++    expect(installedPluginId('intelligence')).toBe('moonup.intelligence')
++    expect(pluginApiPath(installedPluginId('intelligence'), '/tests')).toBe(
++      '/plugins/moonup.intelligence/api/tests',
++    )
++    expect(() => pluginApiPath('intelligence', '/tests')).toThrow()
++  })
++
+   // A valid plugin requests an endpoint inside its assigned namespace. Encoding
+   // stays unchanged while the fixed host prefix prevents cross-plugin selection.
+   it('joins one validated plugin namespace', () => {
+diff --git a/frontend/src/api/pluginPaths.ts b/frontend/src/api/pluginPaths.ts
+--- a/frontend/src/api/pluginPaths.ts
++++ b/frontend/src/api/pluginPaths.ts
+@@ -2,6 +2,21 @@
+ // escape its installed plugin namespace. Classification also distinguishes raw
+ // plugin responses from native panel envelopes, keeping plugin-owned code/data
+ // properties and explicitly supplied query values intact in the shared client.
++
++// A page alias is presentation only. Keep the installed ID in discovery,
++// requests, asset URLs, storage, and access checks. Old bookmarks still work.
++const monitorId = 'moonup.intelligence'
++const monitorPath = 'intelligence'
++
++/** installedPluginId resolves the exact short name before authorized page lookup. */
++export function installedPluginId(segment: string): string {
++  return segment === monitorPath ? monitorId : segment
++}
++
++/** pluginPagePath shortens just the monitor's user and administrator routes. */
++export function pluginPagePath(path: string): string {
++  return path.replace(/^(\/admin)?\/ext\/moonup\.intelligence(?=\/|$)/, `$1/ext/${monitorPath}`)
++}
+
+ /** pluginApiPath validates a plugin-relative path and joins its fixed API namespace.
+  * Query values belong in request options. Encoded traversal, authority syntax,
+diff --git a/frontend/src/components/layout/__tests__/AppSidebar.spec.ts b/frontend/src/components/layout/__tests__/AppSidebar.spec.ts
+--- a/frontend/src/components/layout/__tests__/AppSidebar.spec.ts
++++ b/frontend/src/components/layout/__tests__/AppSidebar.spec.ts
+@@ -348,7 +348,7 @@
+ // Different plugins declare tied priorities and both user and administrator menus.
+ // The sidebar preserves audience boundaries and stable plugin identity ordering in the ordinary user section.
+ it('filters and orders accepted plugin menu contributions', () => {
+-  state.plugins = ['test.zeta', 'test.alpha'].map((id): PluginUI => ({
++  state.plugins = ['test.zeta', 'test.alpha', 'moonup.intelligence'].map((id): PluginUI => ({
+     id,
+     version: '1.0.0',
+     name: id,
+@@ -378,5 +378,7 @@
+   const links = wrapper.findAll('[to]').map((link) => link.attributes('to'))
+   expect(links.indexOf('/ext/test.alpha')).toBeLessThan(links.indexOf('/ext/test.zeta'))
+   expect(links).not.toContain('/admin/ext/test.alpha')
++  expect(links).toContain('/ext/intelligence')
++  expect(links).not.toContain('/admin/ext/intelligence')
+   expect(wrapper.html()).not.toContain('onload=')
+ })
+diff --git a/frontend/src/components/layout/navigationItems.ts b/frontend/src/components/layout/navigationItems.ts
+--- a/frontend/src/components/layout/navigationItems.ts
++++ b/frontend/src/components/layout/navigationItems.ts
+@@ -6,6 +6,7 @@
+ import { useAppStore } from '@/stores/app'
+ import { usePluginsStore } from '@/stores/plugins'
+ import type { PluginAudience } from '@/api/plugins.types'
++import { pluginPagePath } from '@/api/pluginPaths'
+
+ // navigationItems.ts builds the role-specific console destinations shared by the sidebar
+ // and the global search palette. Both surfaces must offer the same pages, so the
+@@ -99,7 +100,7 @@
+           a.index - b.index,
+       )
+       .map(({ menu }) => ({
+-        path: menu.route,
++        path: pluginPagePath(menu.route),
+         label: menu.label,
+         icon: null,
+         iconSvg: menu.icon_svg,
+diff --git a/frontend/src/pluginHost/hostApi.ts b/frontend/src/pluginHost/hostApi.ts
+--- a/frontend/src/pluginHost/hostApi.ts
++++ b/frontend/src/pluginHost/hostApi.ts
+@@ -10,6 +10,7 @@
+ } from '@tokenflux/tokenrouter-plugin-sdk'
+ import type { PluginPage, PluginUI } from '@/api/plugins.types'
+ import { requestPlugin } from '@/api/plugins'
++import { pluginPagePath } from '@/api/pluginPaths'
+ import { useAuthStore } from '@/stores/auth'
+ import { useAppStore } from '@/stores/app'
+ import { useTheme } from '@/composables/useTheme'
+@@ -131,7 +132,8 @@
+       throw new HostRequestError('Plugin page does not exist', 404, 'PLUGIN_PAGE_NOT_FOUND')
+     }
+     const prefix = page.audience === 'admin' ? '/admin/ext' : '/ext'
+-    void router.push({ path: `${prefix}/${plugin.id}${path ? `/${path}` : ''}`, query })
++    const routePath = `${prefix}/${plugin.id}${path ? `/${path}` : ''}`
++    void router.push({ path: pluginPagePath(routePath), query })
+   }
+
+   /** refreshAccount reloads the current account after a completed plugin wallet action. */
+diff --git a/frontend/src/router/__tests__/title.spec.ts b/frontend/src/router/__tests__/title.spec.ts
+--- a/frontend/src/router/__tests__/title.spec.ts
++++ b/frontend/src/router/__tests__/title.spec.ts
+@@ -91,6 +91,10 @@
+     meta: { title: 'Plugin' },
+   }
+   expect(resolveRouteDocumentTitle(route, 'Site', [], [plugin])).toBe('Check-in - Site')
++  const shortRoute = { ...route, params: { pluginId: 'intelligence', subpath: [] } }
++  const monitor = { ...plugin, id: 'moonup.intelligence' }
++  expect(resolveRouteDocumentTitle(shortRoute, 'Site', [], [monitor])).toBe('Check-in - Site')
++  expect(resolveRouteDocumentTitle(shortRoute, 'Site', [], [plugin])).toBe('Plugin - Site')
+   expect(
+     resolveRouteDocumentTitle({ ...route, name: 'AdminPluginPage' }, 'Site', [], [plugin]),
+   ).toBe('Check-in history - Site')
+diff --git a/frontend/src/router/title.ts b/frontend/src/router/title.ts
+--- a/frontend/src/router/title.ts
++++ b/frontend/src/router/title.ts
+@@ -2,6 +2,7 @@
+ import type { RouteLocationNormalizedLoaded } from 'vue-router'
+ import type { CustomMenuItem } from '@/api/settings.types'
+ import type { PluginUI } from '@/api/plugins.types'
++import { installedPluginId } from '@/api/pluginPaths'
+ import { useAppStore } from '@/stores/app'
+ import { useAuthStore } from '@/stores/auth'
+ import { useAdminSettingsStore } from '@/stores/adminSettings'
+@@ -50,7 +51,8 @@
+   plugins: readonly PluginUI[] = [],
+ ): string {
+   if (route.name === 'PluginPage' || route.name === 'AdminPluginPage') {
+-    const plugin = plugins.find((entry) => entry.id === route.params.pluginId)
++    const segment = typeof route.params.pluginId === 'string' ? route.params.pluginId : ''
++    const plugin = plugins.find((entry) => entry.id === installedPluginId(segment))
+     const audience = route.name === 'AdminPluginPage' ? 'admin' : 'user'
+     const subpath = route.params.subpath
+     const path = Array.isArray(subpath) ? subpath.join('/') : subpath || ''
+diff --git a/frontend/src/views/admin/plugins/detail/PluginOverviewPanel.vue b/frontend/src/views/admin/plugins/detail/PluginOverviewPanel.vue
+--- a/frontend/src/views/admin/plugins/detail/PluginOverviewPanel.vue
++++ b/frontend/src/views/admin/plugins/detail/PluginOverviewPanel.vue
+@@ -7,6 +7,7 @@
+   PluginInstallation,
+ } from '@/api/admin/plugins.types'
+ import type { PluginManifest } from '@/api/plugins.types'
++import { pluginPagePath } from '@/api/pluginPaths'
+ import Icon from '@/components/icons/Icon.vue'
+ import PluginPermissionList from '@/components/plugin/PluginPermissionList.vue'
+ import { pluginText } from '@/components/plugin/configurationFields'
+@@ -78,7 +79,7 @@
+ /** pageRoute builds the host route that serves one contributed page. */
+ function pageRoute(audience: string, path: string): string {
+   const base = audience === 'admin' ? '/admin/ext' : '/ext'
+-  return `${base}/${props.manifest.id}${path ? `/${path}` : ''}`
++  return pluginPagePath(`${base}/${props.manifest.id}${path ? `/${path}` : ''}`)
+ }
+
+ /** available reports whether the release has a usable archive for a platform.
+diff --git a/frontend/src/views/plugin/PluginPageView.vue b/frontend/src/views/plugin/PluginPageView.vue
+--- a/frontend/src/views/plugin/PluginPageView.vue
++++ b/frontend/src/views/plugin/PluginPageView.vue
+@@ -22,6 +22,7 @@
+ import { useAuthStore } from '@/stores/auth'
+ import { getLocale } from '@/i18n'
+ import type { PluginPage, PluginUI } from '@/api/plugins.types'
++import { installedPluginId } from '@/api/pluginPaths'
+ import { normalizePluginPage } from '@tokenflux/tokenrouter-plugin-sdk'
+
+ // PluginPageView.vue resolves authorized plugin pages and isolates their rendering
+@@ -55,7 +56,7 @@
+ let generation = 0
+ const mountKey = shallowRef(0)
+ const pluginId = computed(() =>
+-  typeof route.params.pluginId === 'string' ? route.params.pluginId : '',
++  typeof route.params.pluginId === 'string' ? installedPluginId(route.params.pluginId) : '',
+ )
+ const audience = computed(() => (route.meta.requiresAdmin ? 'admin' : 'user'))
+ const subpath = computed(() => {
+diff --git a/frontend/src/views/plugin/__tests__/PluginPageView.spec.ts b/frontend/src/views/plugin/__tests__/PluginPageView.spec.ts
+--- a/frontend/src/views/plugin/__tests__/PluginPageView.spec.ts
++++ b/frontend/src/views/plugin/__tests__/PluginPageView.spec.ts
+@@ -87,6 +87,26 @@
+ })
+
+ describe('plugin page lifecycle', () => {
++  // A direct short link resolves against the authorized installation for each audience.
++  it('loads the monitor by its short name without changing installation identity', async () => {
++    fixture.route.params.pluginId = 'intelligence'
++    fixture.store.plugins = [{ ...description(), id: 'moonup.intelligence' }]
++    fixture.load.mockResolvedValue({
++      pages: {
++        home: { template: '<p>User monitor</p>' },
++        admin: { template: '<p>Admin monitor</p>' },
++      },
++    })
++    const wrapper = mount(PluginPageView)
++    wrappers.push(wrapper)
++    await flushPromises()
++    expect(wrapper.text()).toContain('User monitor')
++    fixture.route.meta.requiresAdmin = true
++    await flushPromises()
++    expect(wrapper.text()).toContain('Admin monitor')
++    expect(fixture.load.mock.calls[0][0].id).toBe('moonup.intelligence')
++  })
++
+   // A legal Vue functional component returns a VNode synchronously from its render call.
+   // The plugin page must render it without treating that VNode as a loader promise.
+   it('renders functional components accepted by the SDK', async () => {
